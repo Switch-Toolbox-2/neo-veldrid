@@ -104,7 +104,7 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
         else
         {
             // Round up to the nearest multiple of bufferImageGranularity.
-            size = ((size / _bufferImageGranularity) + 1) * _bufferImageGranularity;
+            size = (size + _bufferImageGranularity - 1) / _bufferImageGranularity * _bufferImageGranularity;
         }
         _totalAllocatedBytes += size;
 
@@ -157,7 +157,7 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
                     }
                 }
 
-                return new VkMemoryBlock(memory, 0, size, memoryTypeBits, mappedPtr, true);
+                return new VkMemoryBlock(memory, 0, size, memoryTypeIndex, mappedPtr, true);
             }
             else
             {
@@ -214,11 +214,17 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
 
     private class ChunkAllocatorSet : IDisposable
     {
+        private const ulong InitialPersistentMappedChunkSize = 1024 * 1024 * 4;
+        private const ulong MaxPersistentMappedChunkSize = 1024 * 1024 * 64;
+        private const ulong InitialUnmappedChunkSize = 1024 * 1024 * 16;
+        private const ulong MaxUnmappedChunkSize = 1024 * 1024 * 256;
+
         private readonly Silk.NET.Vulkan.Vk _vk;
         private readonly Device _device;
         private readonly uint _memoryTypeIndex;
         private readonly bool _persistentMapped;
         private readonly List<ChunkAllocator> _allocators = new List<ChunkAllocator>();
+        private ulong _nextChunkSize;
 
         public ChunkAllocatorSet(Silk.NET.Vulkan.Vk vk, Device device, uint memoryTypeIndex, bool persistentMapped)
         {
@@ -226,6 +232,7 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
             _device = device;
             _memoryTypeIndex = memoryTypeIndex;
             _persistentMapped = persistentMapped;
+            _nextChunkSize = persistentMapped ? InitialPersistentMappedChunkSize : InitialUnmappedChunkSize;
         }
 
         public bool Allocate(ulong size, ulong alignment, out VkMemoryBlock block)
@@ -238,18 +245,34 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
                 }
             }
 
-            ChunkAllocator newAllocator = new ChunkAllocator(_vk, _device, _memoryTypeIndex, _persistentMapped);
+            ulong maxChunkSize = _persistentMapped ? MaxPersistentMappedChunkSize : MaxUnmappedChunkSize;
+            ulong chunkSize = _nextChunkSize;
+            while (chunkSize < size + alignment)
+            {
+                chunkSize *= 2;
+            }
+            _nextChunkSize = Math.Min(Math.Max(chunkSize * 2, _nextChunkSize), maxChunkSize);
+
+            ChunkAllocator newAllocator = new ChunkAllocator(_vk, _device, _memoryTypeIndex, _persistentMapped, chunkSize);
             _allocators.Add(newAllocator);
             return newAllocator.Allocate(size, alignment, out block);
         }
 
         public void Free(VkMemoryBlock block)
         {
-            foreach (ChunkAllocator chunk in _allocators)
+            for (int i = 0; i < _allocators.Count; i++)
             {
+                ChunkAllocator chunk = _allocators[i];
                 if (chunk.Memory.Handle == block.DeviceMemory.Handle)
                 {
                     chunk.Free(block);
+
+                    if (chunk.IsEmpty && _allocators.Count > 1)
+                    {
+                        chunk.Dispose();
+                        _allocators.RemoveAt(i);
+                    }
+                    return;
                 }
             }
         }
@@ -265,28 +288,26 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
 
     private class ChunkAllocator : IDisposable
     {
-        private const ulong PersistentMappedChunkSize = 1024 * 1024 * 64;
-        private const ulong UnmappedChunkSize = 1024 * 1024 * 256;
         private readonly Silk.NET.Vulkan.Vk _vk;
         private readonly Device _device;
         private readonly uint _memoryTypeIndex;
-        private readonly bool _persistentMapped;
-        private readonly List<VkMemoryBlock> _freeBlocks = new List<VkMemoryBlock>();
+        private readonly List<VkMemoryBlock> _freeBlocks = new List<VkMemoryBlock>(); 
         private readonly DeviceMemory _memory;
         private readonly void* _mappedPtr;
 
-        private ulong _totalMemorySize;
-        private ulong _totalAllocatedBytes = 0;
+        private readonly ulong _totalMemorySize;
+        private ulong _totalAllocatedBytes;
 
         public DeviceMemory Memory => _memory;
 
-        public ChunkAllocator(Silk.NET.Vulkan.Vk vk, Device device, uint memoryTypeIndex, bool persistentMapped)
+        public bool IsEmpty => _totalAllocatedBytes == 0;
+
+        public ChunkAllocator(Silk.NET.Vulkan.Vk vk, Device device, uint memoryTypeIndex, bool persistentMapped, ulong size)
         {
             _vk = vk;
             _device = device;
             _memoryTypeIndex = memoryTypeIndex;
-            _persistentMapped = persistentMapped;
-            _totalMemorySize = persistentMapped ? PersistentMappedChunkSize : UnmappedChunkSize;
+            _totalMemorySize = size;
 
             MemoryAllocateInfo memoryAI = new MemoryAllocateInfo
             {
@@ -305,14 +326,12 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
             }
             _mappedPtr = mappedPtr;
 
-            VkMemoryBlock initialBlock = new VkMemoryBlock(
-                _memory,
-                0,
-                _totalMemorySize,
-                _memoryTypeIndex,
-                _mappedPtr,
-                false);
-            _freeBlocks.Add(initialBlock);
+            _freeBlocks.Add(NewBlock(0, _totalMemorySize));
+        }
+
+        private VkMemoryBlock NewBlock(ulong offset, ulong size)
+        {
+            return new VkMemoryBlock(_memory, offset, size, _memoryTypeIndex, _mappedPtr, false);
         }
 
         public bool Allocate(ulong size, ulong alignment, out VkMemoryBlock block)
@@ -322,49 +341,29 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
                 for (int i = 0; i < _freeBlocks.Count; i++)
                 {
                     VkMemoryBlock freeBlock = _freeBlocks[i];
-                    ulong alignedBlockSize = freeBlock.Size;
-                    if (freeBlock.Offset % alignment != 0)
+                    ulong padding = freeBlock.Offset % alignment == 0 ? 0 : alignment - (freeBlock.Offset % alignment);
+                    if (freeBlock.Size < padding + size)
                     {
-                        ulong alignmentCorrection = (alignment - freeBlock.Offset % alignment);
-                        if (alignedBlockSize <= alignmentCorrection)
-                        {
-                            continue;
-                        }
-                        alignedBlockSize -= alignmentCorrection;
+                        continue;
                     }
 
-                    if (alignedBlockSize >= size) // Valid match -- split it and return.
+                    _freeBlocks.RemoveAt(i);
+                    ulong rest = freeBlock.Size - padding - size;
+                    if (rest > 0)
                     {
-                        _freeBlocks.RemoveAt(i);
+                        _freeBlocks.Insert(i, NewBlock(freeBlock.Offset + padding + size, rest));
+                    }
+                    if (padding > 0)
+                    {
+                        _freeBlocks.Insert(i, NewBlock(freeBlock.Offset, padding));
+                    }
 
-                        freeBlock.Size = alignedBlockSize;
-                        if ((freeBlock.Offset % alignment) != 0)
-                        {
-                            freeBlock.Offset += alignment - (freeBlock.Offset % alignment);
-                        }
-
-                        block = freeBlock;
-
-                        if (alignedBlockSize != size)
-                        {
-                            VkMemoryBlock splitBlock = new VkMemoryBlock(
-                                freeBlock.DeviceMemory,
-                                freeBlock.Offset + size,
-                                freeBlock.Size - size,
-                                _memoryTypeIndex,
-                                freeBlock.BaseMappedPointer,
-                                false);
-                            _freeBlocks.Insert(i, splitBlock);
-                            block = freeBlock;
-                            block.Size = size;
-                        }
-
+                    block = NewBlock(freeBlock.Offset + padding, size);
 #if DEBUG
-                        CheckAllocatedBlock(block);
+                    CheckAllocatedBlock(block);
 #endif
-                        _totalAllocatedBytes += alignedBlockSize;
-                        return true;
-                    }
+                    _totalAllocatedBytes += size;
+                    return true;
                 }
 
                 block = default(VkMemoryBlock);
@@ -374,53 +373,33 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
 
         public void Free(VkMemoryBlock block)
         {
-            for (int i = 0; i < _freeBlocks.Count; i++)
-            {
-                if (_freeBlocks[i].Offset > block.Offset)
-                {
-                    _freeBlocks.Insert(i, block);
-                    MergeContiguousBlocks();
-#if DEBUG
-                    RemoveAllocatedBlock(block);
-#endif
-                    return;
-                }
-            }
-
-            _freeBlocks.Add(block);
 #if DEBUG
             RemoveAllocatedBlock(block);
 #endif
             _totalAllocatedBytes -= block.Size;
-        }
 
-        private void MergeContiguousBlocks()
-        {
-            int contiguousLength = 1;
-            for (int i = 0; i < _freeBlocks.Count - 1; i++)
+            int index = 0;
+            while (index < _freeBlocks.Count && _freeBlocks[index].Offset < block.Offset)
             {
-                ulong blockStart = _freeBlocks[i].Offset;
-                while (i + contiguousLength < _freeBlocks.Count
-                    && _freeBlocks[i + contiguousLength - 1].End == _freeBlocks[i + contiguousLength].Offset)
-                {
-                    contiguousLength += 1;
-                }
-
-                if (contiguousLength > 1)
-                {
-                    ulong blockEnd = _freeBlocks[i + contiguousLength - 1].End;
-                    _freeBlocks.RemoveRange(i, contiguousLength);
-                    VkMemoryBlock mergedBlock = new VkMemoryBlock(
-                        Memory,
-                        blockStart,
-                        blockEnd - blockStart,
-                        _memoryTypeIndex,
-                        _mappedPtr,
-                        false);
-                    _freeBlocks.Insert(i, mergedBlock);
-                    contiguousLength = 0;
-                }
+                index++;
             }
+
+            ulong offset = block.Offset;
+            ulong end = block.End;
+
+            if (index < _freeBlocks.Count && _freeBlocks[index].Offset == end)
+            {
+                end = _freeBlocks[index].End;
+                _freeBlocks.RemoveAt(index);
+            }
+            if (index > 0 && _freeBlocks[index - 1].End == offset)
+            {
+                offset = _freeBlocks[index - 1].Offset;
+                _freeBlocks.RemoveAt(index - 1);
+                index--;
+            }
+
+            _freeBlocks.Insert(index, NewBlock(offset, end - offset));
         }
 
 #if DEBUG
@@ -438,15 +417,7 @@ internal unsafe class VkDeviceMemoryManager : IDisposable
 
         private bool BlocksOverlap(VkMemoryBlock first, VkMemoryBlock second)
         {
-            ulong firstStart = first.Offset;
-            ulong firstEnd = first.Offset + first.Size;
-            ulong secondStart = second.Offset;
-            ulong secondEnd = second.Offset + second.Size;
-
-            return (firstStart <= secondStart && firstEnd > secondStart
-                || firstStart >= secondStart && firstEnd <= secondEnd
-                || firstStart < secondEnd && firstEnd >= secondEnd
-                || firstStart <= secondStart && firstEnd >= secondEnd);
+            return first.Offset < second.End && second.Offset < first.End;
         }
 
         private void RemoveAllocatedBlock(VkMemoryBlock block)
